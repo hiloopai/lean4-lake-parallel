@@ -222,10 +222,16 @@ def tests(release: Path, overlay: Path, logs: Path) -> None:
     )
     scratch = Path(tempfile.mkdtemp(prefix="lake-tests-"))
     roots = {}
-    for variant in ("release", "overlay"):
+    for variant, prefix in (("release", release), ("overlay", overlay)):
         root = scratch / variant
         shutil.copytree(REPO / "tests/lake", root / "tests/lake", symlinks=True)
         shutil.copytree(REPO / "src/lake", root / "src/lake", symlinks=True)
+        # All run_test.sh workers enter this workspace via lake env. Finish
+        # writing its initial manifest before any other process can read it.
+        subprocess.run(
+            ["lake", "env", "true"], cwd=root / "tests/lake",
+            env=toolchain_env(prefix, scratch / "home" / variant), check=True,
+        )
         roots[variant] = root
 
     def run(variant: str, name: str) -> tuple[str, str, int]:

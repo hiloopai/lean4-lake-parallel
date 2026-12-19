@@ -267,6 +267,7 @@ jobs:
             // actually ship is built that way; everything below it builds unstamped so that it can
             // reuse cached artifacts.
             const stamped = level >= 2;
+            const lakeCache = !stamped && ${{ github.repository != 'hiloopai/lean4-lake-parallel' || vars.LAKE_CACHE_ENDPOINT != '' }};
             console.log(`level: ${level}, fast: ${fast}`);
             // use large runners where available (original repo)
             let large = ${{ github.repository == 'leanprover/lean4' }};
@@ -311,8 +312,8 @@ jobs:
                 // We are not warning-free yet on all platforms, start with Linux
                 // A stamped build would reject the `.olean`s the cache holds from other commits, so
                 // it neither enables the cache for the build nor transfers it.
-                "CMAKE_OPTIONS": "-DLEAN_EXTRA_CXX_FLAGS=-Werror" + (stamped ? "" : " -DUSE_LAKE_CACHE=ON"),
-                "lake-cache": !stamped,
+                "CMAKE_OPTIONS": "-DLEAN_EXTRA_CXX_FLAGS=-Werror" + (lakeCache ? " -DUSE_LAKE_CACHE=ON" : ""),
+                "lake-cache": lakeCache,
               },
               {
                 "name": "Linux RelWithAssert",

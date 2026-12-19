@@ -1,7 +1,7 @@
 """Select, test and check the Lake overlay against the release toolchain it overlays.
 
   check.py select PREFIX BUILD OUT        copy the built Lake files that differ from PREFIX's into OUT
-  check.py tests RELEASE OVERLAY LOGS     tests/lake under both toolchains: exit codes must match
+  check.py tests RELEASE OVERLAY LOGS     check compiler slots and compare tests/lake exit codes
   check.py sound RELEASE OVERLAY WORK LOGS
       the same edits built by both toolchains' Lake in copies of WORK (as `build.sh` left it):
       exit codes, job counts, built modules and every trace must match. A stock-vs-stock
@@ -9,16 +9,20 @@
 """
 
 import concurrent.futures
+import fcntl
 import filecmp
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from select import POLLIN, poll
 
 REPO = Path(__file__).resolve().parents[2]
 # Every file a toolchain carries for Lake. Lake's own build also writes traces and hashes there.
@@ -77,7 +81,87 @@ def toolchain_env(prefix: Path, home: Path) -> dict[str, str]:
     )
 
 
+def compiler_slots(overlay: Path) -> None:
+    """Gate real module compilers during elaboration to observe the first wave."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = toolchain_env(overlay, Path(tmp) / "home")
+        env.pop("LAKE_LEAN_JOBS", None)
+        env.update(LEAN_NUM_THREADS="32", LAKE_ARTIFACT_CACHE="true",
+                   LAKE_RESTORE_ARTIFACTS="true", LAKE_OUTPUTS_UNPACKED="1")
+        cmd = ["lake", "build", "--wfail", "-o", "outputs.jsonl", "+Test"]
+        for bad in ("", "0", "-1", "abc"):
+            p = subprocess.run(["lake", "--version"], env=dict(env, LAKE_LEAN_JOBS=bad), capture_output=True)
+            assert p.returncode and b"invalid LAKE_LEAN_JOBS" in p.stderr, bad
+
+        @contextmanager
+        def build(name: str, limit: int | None):
+            root = Path(tmp) / name
+            (root / "Test").mkdir(parents=True)
+            (root / "lakefile.toml").write_text('name = "test"\n[[lean_lib]]\nname = "Test"\n')
+            imports = ""
+            for i in range(4):
+                imports += f"import Test.M{i}\n"
+                (root / f"Test/M{i}.lean").write_text(
+                    'module\n/-! Report entry before waiting for the build gate. -/\n'
+                    '#eval do\n  IO.FS.writeFile "ready" "+"\n'
+                    '  IO.FS.withFile "gate" .read fun h => h.lock false\n'
+                    f'public def n{i} := {i}\n'
+                )
+            (root / "Test.lean").write_text(
+                imports + "/-! Require all four leaves. -/\nexample : n0 + n1 + n2 + n3 = 6 := rfl\n"
+            )
+            settings = dict(env, LAKE_CACHE_DIR=str(root / "cache"))
+            if limit is not None:
+                settings["LAKE_LEAN_JOBS"] = str(limit)
+            os.mkfifo(root / "ready")
+            with open(root / "ready", "r+b", buffering=0) as ready, open(root / "gate", "w") as gate:
+                fcntl.flock(gate, fcntl.LOCK_EX)
+                events = poll()
+                events.register(ready, POLLIN)
+                with subprocess.Popen(cmd, cwd=root, env=settings, start_new_session=True) as p:
+                    try:
+                        for _ in range(limit or 4):
+                            if not events.poll(30000) or ready.read(1) != b"+":
+                                raise AssertionError(f"{name}: fewer compilers than expected")
+                        if limit and events.poll(300):
+                            raise AssertionError(f"{name}: more than {limit} compilers")
+                        yield p
+                        fcntl.flock(gate, fcntl.LOCK_UN)
+                        code = p.wait(timeout=60)
+                        assert code == (-signal.SIGKILL if name == "cancel" else 0), (name, code)
+                    finally:
+                        if p.poll() is None:
+                            os.killpg(p.pid, signal.SIGKILL)
+
+        with build("default", None):
+            pass
+        with build("many", 2), build("cancel", 1) as p:
+            os.killpg(p.pid, signal.SIGKILL)
+        with build("one", 1):
+            pass
+
+        # Every failing sibling must release its slot for the next.
+        root = Path(tmp) / "cancel"
+        default = Path(tmp) / "default"
+        settings = dict(env, LAKE_LEAN_JOBS="1", LAKE_CACHE_DIR=str(default / "cache"))
+        for i in range(4):
+            (root / f"Test/M{i}.lean").write_text(f"/-! Fail this sibling. -/\n#check missing{i}\n")
+        failed = subprocess.run(cmd, cwd=root, env=settings, capture_output=True, text=True, timeout=60)
+        assert failed.returncode and all(f"missing{i}" in failed.stdout + failed.stderr for i in range(4))
+        shutil.copytree(default / "Test", root / "Test", dirs_exist_ok=True)
+        subprocess.run([*cmd, "--no-build"], cwd=root, env=settings, check=True, timeout=60)
+
+        def outputs(name):
+            header, *entries = (Path(tmp) / name / "outputs.jsonl").read_text().splitlines()
+            records = dict(map(json.loads, entries))
+            assert len(records) == 5 and all(isinstance(v, dict) and "o" in v for v in records.values())
+            return header, records
+
+        assert outputs("default") == outputs("many") == outputs("one") == outputs("cancel")
+
+
 def tests(release: Path, overlay: Path, logs: Path) -> None:
+    compiler_slots(overlay)
     lake_tests = REPO / "tests/lake"
     names = sorted(
         p.parent.relative_to(lake_tests).as_posix()

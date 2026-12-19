@@ -762,7 +762,7 @@ public def buildArtifactUnlessUpToDate
             return art
         doBuild depTrace traceFile
     if let some ref ← Internal.getOutputsRef? pkg then
-      ref.insert inputHash art.descr platformIndependent
+      (← getBuildContext).recordOutput ref inputHash (toJson art.descr) platformIndependent
     setTrace art.trace
     setMTime art traceFile
   else

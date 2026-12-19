@@ -102,9 +102,12 @@ public structure BuildContext extends BuildConfig, Context where
   cancelTk? : Option IO.CancelToken := none
   /--
   Memoized `Workspace.findModules` results (see `findModulesCached`).
-  Last, so code compiled against a Lake without it reads the other fields at the same offsets.
+  Keep overlay fields at the end to preserve the offsets of release fields.
   -/
   moduleCache : IO.Ref (Lean.NameMap (Array Module))
+  /-- Combines concurrent built-in writes to `outputsRef?`. -/
+  recordOutput : CacheRef → Hash → Lean.Json → Bool → BaseIO Unit :=
+    fun ref key val independent => ref.insert key val independent
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

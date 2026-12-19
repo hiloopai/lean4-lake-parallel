@@ -97,7 +97,15 @@ def compiler_slots(overlay: Path) -> None:
         def build(name: str, limit: int | None):
             root = Path(tmp) / name
             (root / "Test").mkdir(parents=True)
-            (root / "lakefile.toml").write_text('name = "test"\n[[lean_lib]]\nname = "Test"\n')
+            # Lean starts workers lazily. Nest four tasks so each needs a worker
+            # before any compiler can block one waiting for the gate.
+            (root / "lakefile.lean").write_text(
+                'import Lake.DSL\nopen Lake DSL\npackage test\nlean_lib Test\n'
+                'private def startWorkers : Nat → IO Unit\n'
+                '  | 0 => pure ()\n'
+                '  | n+1 => do IO.ofExcept (← IO.asTask (startWorkers n)).get\n'
+                '#eval startWorkers 4\n'
+            )
             imports = ""
             for i in range(4):
                 imports += f"import Test.M{i}\n"
@@ -120,9 +128,13 @@ def compiler_slots(overlay: Path) -> None:
                 events.register(ready, POLLIN)
                 with subprocess.Popen(cmd, cwd=root, env=settings, start_new_session=True) as p:
                     try:
-                        for _ in range(limit or 4):
+                        for received in range(limit or 4):
                             if not events.poll(30000) or ready.read(1) != b"+":
-                                raise AssertionError(f"{name}: fewer compilers than expected")
+                                prepared = sorted(f.name for f in root.rglob("M*.setup.json"))
+                                raise AssertionError(
+                                    f"{name}: got {received}/{limit or 4} compiler signals, "
+                                    f"Lake exit={p.poll()}, setup files={prepared}"
+                                )
                         if limit and events.poll(300):
                             raise AssertionError(f"{name}: more than {limit} compilers")
                         yield p

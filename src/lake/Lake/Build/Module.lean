@@ -1154,6 +1154,8 @@ def Module.buildLean
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← mkModuleSetup mod presetup
   let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+  -- An interrupted compiler must not leave its output paired with the old trace.
+  removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
   mod.clearOutputHashes
   compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
@@ -1168,6 +1170,11 @@ def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM Mo
     return arts
   | .error e =>
     error s!"failed to retrieve module artifact modification time: {e}"
+
+def SavedTrace.hasModuleWarnings (trace : SavedTrace) (inputHash : Hash) : Bool :=
+  if let .ok data := trace then
+    data.depHash == inputHash && data.log.maxLv ≥ .warning
+  else false
 
 inductive ModuleFetchState
 | complete (arts : ModuleOutputArtifacts)
@@ -1194,6 +1201,9 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
 where
   fetchFromCache? presetup savedTrace restoreAll : JobM ModuleFetchState := do
     let inputHash := (← getTrace).hash
+    -- Fetching via the trace can repopulate the log-free input map.
+    if savedTrace.hasModuleWarnings inputHash then
+      return .incomplete savedTrace none
     let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
       | return .incomplete savedTrace none
     match (ltarOrArts : ModuleOutputs) with
@@ -1204,6 +1214,8 @@ where
       -- Note: This branch implies that only the ltar output is (validly) cached.
       -- Thus, we use only the new trace unpacked from the ltar to resolve further artifacts.
       let savedTrace ← readTraceFile mod.traceFile
+      if savedTrace.hasModuleWarnings inputHash then
+        return .incomplete savedTrace (some ltar)
       let arts? ← getArtifactsUsingTrace? inputHash savedTrace mod.pkg
       if let some (arts : ModuleOutputArtifacts) := arts? then
         -- On initial unpack from cache ensure all artifacts uniformly
@@ -1258,7 +1270,7 @@ where
               discard <| mod.buildLean presetup
         else
           discard <| mod.buildLean presetup
-        if status.isCacheable then
+        if status.isCacheable && (← getLog).maxLv < .warning then
           let arts ← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
           let arts := {arts with ltar? := arts.ltar? <|> ltar?}
           (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs
@@ -1381,7 +1393,12 @@ where
       return allArtsTrace.mix arts.olean.trace
   trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
     if let some ref ← Internal.getOutputsRef? mod.pkg then
-      let record := (← getBuildContext).recordOutput ref (← getTrace).hash
+      let inputHash := (← getTrace).hash
+      -- The registered elaboration job does not forward its log.
+      let .ok data ← readTraceFile mod.traceFile | return arts
+      if data.depHash != inputHash || data.log.maxLv ≥ .warning then
+        return arts
+      let record := (← getBuildContext).recordOutput ref inputHash
       if let some ltar := arts.ltar? then
         record (toJson ltar.descr) (mod.platformIndependent.getD false)
         return arts

@@ -1,7 +1,7 @@
 """Select, test and check the Lake overlay against the release toolchain it overlays.
 
   check.py select PREFIX BUILD OUT        copy the built Lake files that differ from PREFIX's into OUT
-  check.py tests RELEASE OVERLAY LOGS     check compiler slots and compare tests/lake exit codes
+  check.py tests RELEASE OVERLAY LOGS     check overlay features and compare tests/lake exit codes
   check.py sound RELEASE OVERLAY WORK LOGS
       the same edits built by both toolchains' Lake in copies of WORK (as `build.sh` left it):
       exit codes, job counts, built modules and every trace must match. A stock-vs-stock
@@ -160,8 +160,47 @@ def compiler_slots(overlay: Path) -> None:
         assert outputs("default") == outputs("many") == outputs("one") == outputs("cancel")
 
 
+def warning_outputs(overlay: Path) -> None:
+    """Do not export a compiler warning as a log-free module cache hit."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = toolchain_env(overlay, root / "home")
+        cache = root / "cache"
+        env.update(LAKE_CACHE_DIR=str(cache), LAKE_ARTIFACT_CACHE="true",
+                   LAKE_RESTORE_ARTIFACTS="true", LAKE_OUTPUTS_UNPACKED="1")
+        (root / "lakefile.toml").write_text('name="test"\n[[lean_lib]]\nname="Test"\n')
+        (root / "Test").mkdir()
+        (root / "Test/Good.lean").write_text("module\n/-! Clean dependency. -/\npublic def val := 1\n")
+        (root / "Test.lean").write_text(
+            "module\npublic import Test.Good\n/-! Emit an unused variable warning. -/\n"
+            "set_option linter.unusedVariables true\npublic def f (x : Nat) : Nat := val\n"
+        )
+        build = root / ".lake/build"
+
+        def check(*flags, code):
+            p = subprocess.run(["lake", "build", *flags, "-o", "map", "+Test"],
+                               cwd=root, env=env, timeout=60, capture_output=True, text=True)
+            log = p.stdout + p.stderr
+            assert p.returncode == code, (flags, log)
+            assert "warning:" in log and "linter.unusedVariables" in log, log
+            key = json.loads((build / "lib/lean/Test.trace").read_text())["depHash"]
+            assert not (cache / "outputs/test" / f"{key}.json").exists()
+            rows = dict(map(json.loads, (root / "map").read_text().splitlines()[1:]))
+            good = json.loads((build / "lib/lean/Test/Good.trace").read_text())["depHash"]
+            assert set(rows) == {good}
+            return rows
+
+        outputs = check(code=0)
+        assert check("--wfail", "--no-build", code=1) == outputs
+        build.rename(root / "previous")
+        subprocess.run(["lake", "build", "--wfail", "--no-build", "+Test.Good"],
+                       cwd=root, env=env, timeout=60, check=True)
+        assert check("--wfail", code=1) == outputs
+
+
 def tests(release: Path, overlay: Path, logs: Path) -> None:
     compiler_slots(overlay)
+    warning_outputs(overlay)
     lake_tests = REPO / "tests/lake"
     names = sorted(
         p.parent.relative_to(lake_tests).as_posix()

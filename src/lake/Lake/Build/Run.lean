@@ -342,7 +342,7 @@ def monitorJob (ctx : MonitorContext) (job : Job α) : BaseIO (BuildResult α) :
   else
     return {toMonitorResult := result, out := .error "build failed"}
 
-private structure OutputQueue where
+structure OutputQueue where
   next : Nat := 0
   applied : Nat := 0
   pending : List (Hash × Lean.Json × Bool) := []
@@ -352,7 +352,7 @@ Updating the shared map copies its bucket array. The first unapplied writer
 drains all pending inserts in order, outside the queue lock. Other writers
 can enqueue or return as soon as their own write is visible.
 -/
-private def initOutputWriter (ctx : BuildContext) : BaseIO BuildContext := do
+def initOutputWriter (ctx : BuildContext) : BaseIO BuildContext := do
   let some ref := ctx.outputsRef? | return ctx
   let queue ← Std.Mutex.new ({} : OutputQueue)
   let changed ← Std.Condvar.new

@@ -11,6 +11,7 @@ import Lake.Config.Monad
 import Lake.Build.Job.Monad
 import Lake.Build.Index
 import Init.Omega
+import Std.Sync.Mutex
 
 /-! # Build Runner
 
@@ -341,10 +342,42 @@ def monitorJob (ctx : MonitorContext) (job : Job α) : BaseIO (BuildResult α) :
   else
     return {toMonitorResult := result, out := .error "build failed"}
 
+structure OutputQueue where
+  next : Nat := 0
+  applied : Nat := 0
+  pending : List (Hash × Lean.Json × Bool) := []
+
+/--
+Updating the shared map copies its bucket array. The first unapplied writer
+drains all pending inserts in order, outside the queue lock. Other writers
+can enqueue or return as soon as their own write is visible.
+-/
+def initOutputWriter (ctx : BuildContext) : BaseIO BuildContext := do
+  let some ref := ctx.outputsRef? | return ctx
+  let queue ← Std.Mutex.new ({} : OutputQueue)
+  let changed ← Std.Condvar.new
+  return {ctx with recordOutput := fun dest key val independent => do
+    unless ← dest.ptrEq ref do
+      return ← dest.insert key val independent
+    let batch? ← queue.atomically do
+      let ticket ← modifyGet fun q =>
+        (q.next, {q with next := q.next + 1, pending := (key, val, independent) :: q.pending})
+      changed.waitUntil queue do return (← get).applied ≥ ticket
+      let q ← get
+      if q.applied > ticket then return none
+      set {q with pending := []}
+      return some (q.next, q.pending)
+    if let some (next, batch) := batch? then
+      ref.modify fun m => batch.reverse.foldl (fun m (k, v, b) => m.insert k v b) m
+      queue.atomically do
+        modify fun q => {q with applied := next}
+        changed.notifyAll
+  }
+
 def mkBuildContext
   (ws : Workspace) (cfg : BuildConfig) (jobs : JobQueue)
   (cancelTk? : Option IO.CancelToken := none)
-: BaseIO BuildContext := return {
+: BaseIO BuildContext := do initOutputWriter {
   opaqueWs := ws
   toBuildConfig := {cfg with
     macosxDeploymentTarget? := ← id do

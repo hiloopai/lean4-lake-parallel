@@ -397,5 +397,12 @@ if command -v jq > /dev/null; then # skip if no jq found
   test_exp -f $libPath
 fi
 
+# Check immediate visibility and replacement of records in concurrent jobs.
+test_run build records -o produced.records
+test_lines 65 produced.records
+echo 'theorem invalid : False := True.intro' > Ignored.lean
+test_status 1 build records +Ignored -o produced.partial
+check_diff <(sort produced.records) <(sort produced.partial)
+
 # Cleanup
 rm -f produced.* Ignored.lean

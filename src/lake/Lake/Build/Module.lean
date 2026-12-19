@@ -1381,18 +1381,18 @@ where
       return allArtsTrace.mix arts.olean.trace
   trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
     if let some ref ← Internal.getOutputsRef? mod.pkg then
-      let inputHash := (← getTrace).hash
+      let record := (← getBuildContext).recordOutput ref (← getTrace).hash
       if let some ltar := arts.ltar? then
-        ref.insert inputHash ltar.descr (mod.platformIndependent.getD false)
+        record (toJson ltar.descr) (mod.platformIndependent.getD false)
         return arts
       else if (← IO.getEnv "LAKE_OUTPUTS_UNPACKED").isSome then
         -- (overlay) A recorder that stores outputs as they are, such as hiloop's
         -- `cov-lake-cache build`, takes them without an archive packed for every module.
-        ref.insert inputHash arts.descrs (mod.platformIndependent.getD false)
+        record (toJson arts.descrs) (mod.platformIndependent.getD false)
         return arts
       else
         let ltar ← mod.packLtar arts
-        ref.insert inputHash ltar.descr (mod.platformIndependent.getD false)
+        record (toJson ltar.descr) (mod.platformIndependent.getD false)
         return {arts with ltar? := some ltar}
     return arts
 

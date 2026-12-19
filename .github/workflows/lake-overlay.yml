@@ -57,7 +57,13 @@ jobs:
           ldd "$patched/bin/lake" | grep -F "$patched/bin/../lib/lean/libLake_shared.so"
           diff <("$release/bin/lake" --version) <("$patched/bin/lake" --version)
           # Toolchain binaries that load libLake_shared must behave as with the release Lake.
-          for b in leanchecker lean-beam lean-beam-mcp beam-daemon; do
+          # leanchecker ignores --help and defaults to replaying modules on the search path.
+          for prefix in "$release" "$patched"; do
+            log="$RUNNER_TEMP/logs/leanchecker-${prefix##*/}.txt"
+            LEAN_SYSROOT="$prefix" timeout 30 "$prefix/bin/leanchecker" -v Lake.Build.Module > "$log" 2>&1
+            grep -Fx 'replaying Lake.Build.Module' "$log"
+          done
+          for b in lean-beam lean-beam-mcp beam-daemon; do
             [ -x "$release/bin/$b" ] || continue
             a=0; timeout 30 "$release/bin/$b" --help > "$RUNNER_TEMP/logs/$b-release.txt" 2>&1 || a=$?
             p=0; timeout 30 "$patched/bin/$b" --help > "$RUNNER_TEMP/logs/$b-patched.txt" 2>&1 || p=$?

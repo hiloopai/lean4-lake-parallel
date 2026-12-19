@@ -40,13 +40,13 @@ public def compileLeanIR
     env := #[("LEAN_PATH", leanPath.toString)]
   }
 
-private initialize compilerSlots : Option (Std.Mutex Nat × Std.Condvar) ← do
+initialize compilerSlots : Option (Std.Mutex Nat × Std.Condvar) ← do
   let some value ← IO.getEnv "LAKE_LEAN_JOBS" | return none
   let some n := value.toNat? | throw (IO.userError "invalid LAKE_LEAN_JOBS")
   if n == 0 then throw (IO.userError "invalid LAKE_LEAN_JOBS")
   return some (← Std.Mutex.new n, ← Std.Condvar.new)
 
-private def withCompilerSlot (act : LogIO α) : LogIO α := do
+def withCompilerSlot (act : LogIO α) : LogIO α := do
   let some (slots, ready) := compilerSlots | act
   slots.atomicallyOnce ready (do return (← get) > 0) (modify (· - 1))
   try act finally

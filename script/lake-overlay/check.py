@@ -180,6 +180,9 @@ def tests(release: Path, overlay: Path, logs: Path) -> None:
     def run(variant: str, name: str) -> tuple[str, str, int]:
         prefix = release if variant == "release" else overlay
         env = toolchain_env(prefix, scratch / "home" / variant / name.replace("/", "-"))
+        if name == "tests/cache":
+            # Stock Lake diagnoses a missing key before checking for a missing value.
+            env["LAKE_TEST_EMPTY_ROW_BOUND"] = "0" if variant == "release" else "1"
         with open(logs / f"test-{variant}-{name.replace('/', '-')}.log", "wb") as log:
             code = subprocess.run(
                 ["timeout", "900", "bash", "run_test.sh", name],

@@ -328,9 +328,9 @@ test_cmd cmp -s "$CACHE_DIR/artifacts/$hsh.o" "$CACHE_DIR/artifacts/$hsh.dup"
 # that the mappings around them are kept, and that later mappings win
 test_cmd rm -rf "$CACHE_DIR/outputs"
 lake_out cache add malformed-map.jsonl
-match_text 'invalid JSON on line 3' produced.out
-match_text 'invalid JSON on line 5: expected array of size > 1' produced.out
-match_text 'invalid JSON on line 6: expected array of size > 1' produced.out
+match_text 'warning: malformed-map.jsonl: invalid JSON on line 3:' produced.out
+match_text 'warning: malformed-map.jsonl: invalid JSON on line 5: expected array of size > 1' produced.out
+match_text "warning: malformed-map.jsonl: invalid JSON on line 6: expected array of size > ${LAKE_TEST_EMPTY_ROW_BOUND:-1}" produced.out
 no_match_text 'line 2' produced.out
 no_match_text 'line 4' produced.out
 no_match_text 'line 7' produced.out

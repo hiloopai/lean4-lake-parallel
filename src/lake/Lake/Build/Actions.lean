@@ -14,6 +14,7 @@ import Lake.Util.Url
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.System.Platform
+import Std.Sync.Mutex
 import Lean.CoreM
 import Lean.Compiler.Options
 
@@ -38,6 +39,19 @@ public def compileLeanIR
     args := #[setupFile.toString, irFile.toString, cFile.toString]
     env := #[("LEAN_PATH", leanPath.toString)]
   }
+
+initialize compilerSlots : Option (Std.Mutex Nat × Std.Condvar) ← do
+  let some value ← IO.getEnv "LAKE_LEAN_JOBS" | return none
+  let some n := value.toNat? | throw (IO.userError "invalid LAKE_LEAN_JOBS")
+  if n == 0 then throw (IO.userError "invalid LAKE_LEAN_JOBS")
+  return some (← Std.Mutex.new n, ← Std.Condvar.new)
+
+def withCompilerSlot (act : LogIO α) : LogIO α := do
+  let some (slots, ready) := compilerSlots | act
+  slots.atomicallyOnce ready (do return (← get) > 0) (modify (· - 1))
+  try act finally
+    slots.atomically (modify (· + 1))
+    ready.notifyOne
 
 public def compileLeanModule
   (leanFile relLeanFile : FilePath)
@@ -68,7 +82,7 @@ public def compileLeanModule
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
-  let out ← rawProc {
+  let out ← withCompilerSlot <| rawProc {
     args
     cmd := lean.toString
     env := #[

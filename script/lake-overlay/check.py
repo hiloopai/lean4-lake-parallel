@@ -86,15 +86,24 @@ def compiler_slots(overlay: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         env = toolchain_env(overlay, Path(tmp) / "home")
         env.pop("LAKE_LEAN_JOBS", None)
+        env.pop("LAKE_LEAN_GROUP_JOBS", None)
         env.update(LEAN_NUM_THREADS="32", LAKE_ARTIFACT_CACHE="true",
                    LAKE_RESTORE_ARTIFACTS="true", LAKE_OUTPUTS_UNPACKED="1")
         cmd = ["lake", "build", "--wfail", "-o", "outputs.jsonl", "+Test"]
         for bad in ("", "0", "-1", "abc"):
             p = subprocess.run(["lake", "--version"], env=dict(env, LAKE_LEAN_JOBS=bad), capture_output=True)
             assert p.returncode and b"invalid LAKE_LEAN_JOBS" in p.stderr, bad
+        for bad in ("", "0:A:B", "-1:A:B", "1:A", "1::B", "1:A.:B", "1:A:", "1:A:B.C", "1:A:*"):
+            p = subprocess.run(["lake", "--version"], env=dict(env, LAKE_LEAN_GROUP_JOBS=bad), capture_output=True)
+            assert p.returncode and b"invalid LAKE_LEAN_GROUP_JOBS" in p.stderr, bad
+
+        # Two group members, a similar component, and a similar namespace.
+        modules = ["Test.A.Hot", "Test.A.X.Hot.Part", "Test.A.Hotter", "Test.AB.Hot"]
+        files = [Path(m.replace(".", "/") + ".lean") for m in modules]
+        group = "1:Test.A:Hot"
 
         @contextmanager
-        def build(name: str, limit: int | None):
+        def build(name: str, limit: int | None, grouped: bool = False):
             root = Path(tmp) / name
             (root / "Test").mkdir(parents=True)
             # Lean starts workers lazily. Nest four tasks so each needs a worker
@@ -107,11 +116,12 @@ def compiler_slots(overlay: Path) -> None:
                 '#eval startWorkers 4\n'
             )
             imports = ""
-            for i in range(4):
-                imports += f"import Test.M{i}\n"
-                (root / f"Test/M{i}.lean").write_text(
+            for i, file in enumerate(files):
+                imports += f"import {modules[i]}\n"
+                (root / file).parent.mkdir(exist_ok=True, parents=True)
+                (root / file).write_text(
                     'module\n/-! Report entry before waiting for the build gate. -/\n'
-                    '#eval do\n  IO.FS.writeFile "ready" "+"\n'
+                    f'#eval do\n  IO.FS.writeFile "ready" "{i}"\n'
                     '  IO.FS.withFile "gate" .read fun h => h.lock false\n'
                     f'public def n{i} := {i}\n'
                 )
@@ -121,6 +131,9 @@ def compiler_slots(overlay: Path) -> None:
             settings = dict(env, LAKE_CACHE_DIR=str(root / "cache"))
             if limit is not None:
                 settings["LAKE_LEAN_JOBS"] = str(limit)
+            if grouped:
+                settings["LAKE_LEAN_GROUP_JOBS"] = group
+            wave = min(limit or 4, 3 if grouped else 4)
             os.mkfifo(root / "ready")
             with open(root / "ready", "r+b", buffering=0) as ready, open(root / "gate", "w") as gate:
                 fcntl.flock(gate, fcntl.LOCK_EX)
@@ -128,15 +141,20 @@ def compiler_slots(overlay: Path) -> None:
                 events.register(ready, POLLIN)
                 with subprocess.Popen(cmd, cwd=root, env=settings, start_new_session=True) as p:
                     try:
-                        for received in range(limit or 4):
-                            if not events.poll(30000) or ready.read(1) != b"+":
-                                prepared = sorted(f.name for f in root.rglob("M*.setup.json"))
+                        signals = set()
+                        for received in range(wave):
+                            if not events.poll(30000):
+                                prepared = sorted(f.name for f in root.rglob("*.setup.json"))
                                 raise AssertionError(
-                                    f"{name}: got {received}/{limit or 4} compiler signals, "
+                                    f"{name}: got {received}/{wave} compiler signals, "
                                     f"Lake exit={p.poll()}, setup files={prepared}"
                                 )
-                        if limit and events.poll(300):
-                            raise AssertionError(f"{name}: more than {limit} compilers")
+                            signals.add(int(ready.read(1)))
+                        assert len(signals) == wave and signals <= set(range(4)), signals
+                        if grouped:
+                            assert len(signals & {0, 1}) <= 1, signals
+                        if wave < 4 and events.poll(300):
+                            raise AssertionError(f"{name}: more than {wave} compilers")
                         yield p
                         fcntl.flock(gate, fcntl.LOCK_UN)
                         code = p.wait(timeout=60)
@@ -147,17 +165,22 @@ def compiler_slots(overlay: Path) -> None:
 
         with build("default", None):
             pass
-        with build("many", 2), build("cancel", 1) as p:
+        with build("many", 2), build("cancel", 1, grouped=True) as p:
             os.killpg(p.pid, signal.SIGKILL)
         with build("one", 1):
+            pass
+
+        with build("grouped", 3, grouped=True):
+            pass
+        with build("group-only", None, grouped=True):
             pass
 
         # Every failing sibling must release its slot for the next.
         root = Path(tmp) / "cancel"
         default = Path(tmp) / "default"
-        settings = dict(env, LAKE_LEAN_JOBS="1", LAKE_CACHE_DIR=str(default / "cache"))
-        for i in range(4):
-            (root / f"Test/M{i}.lean").write_text(f"/-! Fail this sibling. -/\n#check missing{i}\n")
+        settings = dict(env, LAKE_LEAN_JOBS="1", LAKE_LEAN_GROUP_JOBS=group, LAKE_CACHE_DIR=str(default / "cache"))
+        for i, file in enumerate(files):
+            (root / file).write_text(f"/-! Fail this sibling. -/\n#check missing{i}\n")
         failed = subprocess.run(cmd, cwd=root, env=settings, capture_output=True, text=True, timeout=60)
         assert failed.returncode and all(f"missing{i}" in failed.stdout + failed.stderr for i in range(4))
         shutil.copytree(default / "Test", root / "Test", dirs_exist_ok=True)
@@ -169,7 +192,8 @@ def compiler_slots(overlay: Path) -> None:
             assert len(records) == 5 and all(isinstance(v, dict) and "o" in v for v in records.values())
             return header, records
 
-        assert outputs("default") == outputs("many") == outputs("one") == outputs("cancel")
+        for name in ("many", "one", "cancel", "grouped", "group-only"):
+            assert outputs(name) == outputs("default"), name
 
 
 def warning_outputs(overlay: Path) -> None:

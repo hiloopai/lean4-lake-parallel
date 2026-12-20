@@ -40,18 +40,44 @@ public def compileLeanIR
     env := #[("LEAN_PATH", leanPath.toString)]
   }
 
-initialize compilerSlots : Option (Std.Mutex Nat × Std.Condvar) ← do
+abbrev CompilerSlots := Std.Mutex Nat × Std.Condvar
+
+initialize compilerSlots : Option CompilerSlots ← do
   let some value ← IO.getEnv "LAKE_LEAN_JOBS" | return none
   let some n := value.toNat? | throw (IO.userError "invalid LAKE_LEAN_JOBS")
   if n == 0 then throw (IO.userError "invalid LAKE_LEAN_JOBS")
   return some (← Std.Mutex.new n, ← Std.Condvar.new)
 
-def withCompilerSlot (act : LogIO α) : LogIO α := do
-  let some (slots, ready) := compilerSlots | act
+-- LAKE_LEAN_GROUP_JOBS=count:namespace:component additionally limits compilers
+-- for modules containing the exact component anywhere below the namespace.
+initialize compilerGroup : Option (Name × String × CompilerSlots) ← do
+  let some value ← IO.getEnv "LAKE_LEAN_GROUP_JOBS" | return none
+  let invalid := IO.userError "invalid LAKE_LEAN_GROUP_JOBS (expected count:namespace:component)"
+  let [count, root, component] := (value.split ':').toStringList | throw invalid
+  let some n := count.toNat? | throw invalid
+  if n == 0 || (root.split '.').toStringList.any String.isEmpty || component.isEmpty ||
+      component.contains '.' || value.any (fun c => c.isWhitespace || c == '*') then
+    throw invalid
+  return some (root.toName, component, ← Std.Mutex.new n, ← Std.Condvar.new)
+
+def inCompilerGroup (root : Name) (component : String) : Name → Bool
+  | .str parent s => (s == component && root.isPrefixOf parent) || inCompilerGroup root component parent
+  | _ => false
+
+def withSlot (limit : Option CompilerSlots) (act : LogIO α) : LogIO α := do
+  let some (slots, ready) := limit | act
   slots.atomicallyOnce ready (do return (← get) > 0) (modify (· - 1))
   try act finally
     slots.atomically (modify (· + 1))
     ready.notifyOne
+
+def withCompilerSlot (mod : Name) (act : LogIO α) : LogIO α := do
+  let compile := withSlot compilerSlots act
+  if let some (root, component, slots) := compilerGroup then
+    if inCompilerGroup root component mod then
+      -- Group waiters must leave the global slots available to other modules.
+      return ← withSlot (some slots) compile
+  compile
 
 public def compileLeanModule
   (leanFile relLeanFile : FilePath)
@@ -82,7 +108,7 @@ public def compileLeanModule
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
-  let out ← withCompilerSlot <| rawProc {
+  let out ← withCompilerSlot setup.name <| rawProc {
     args
     cmd := lean.toString
     env := #[

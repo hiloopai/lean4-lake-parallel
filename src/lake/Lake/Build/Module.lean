@@ -1127,7 +1127,10 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
     "-C", self.irDir.toString,
     "-x", "-j", "-"
   ]
-  proc (quiet := true) (input? := input.compress) {cmd := (← getLeantar).toString, args}
+  -- Rayon parallelizes across archives, and this child receives only one.
+  proc (quiet := true) (input? := input.compress) {
+    cmd := (← getLeantar).toString, args, env := #[("RAYON_NUM_THREADS", "1")]
+  }
 
 def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
   withRegisterJob s!"{self.name}:ltar" <| withCurrPackage self.pkg do

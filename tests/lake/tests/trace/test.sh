@@ -15,6 +15,19 @@ test_exp -f .lake/build/lib/lean/Foo.trace
 # Tests that a proper trace prevents a rebuild
 test_run build --no-build
 
+# A valid prefix must not hide trailing bytes in a hash file.
+hash=.lake/build/lib/lean/Foo.olean.hash
+cp "$hash" "$hash.expected"
+printf '\377' >> "$hash"
+test_run build --no-build --wfail
+test_cmd cmp "$hash.expected" "$hash"
+
+# Rehash even a well-formed sidecar when explicitly requested.
+printf '0123456789abcdef' > "$hash"
+test_run build --no-build --wfail --rehash
+test_cmd cmp "$hash.expected" "$hash"
+rm "$hash.expected"
+
 # Tests that Lake accepts pure numerical traces
 if command -v jq > /dev/null; then # skip if no jq found
   jq -r '.depHash' .lake/build/lib/lean/Foo.trace > .lake/build/lib/lean/Foo.trace.hash

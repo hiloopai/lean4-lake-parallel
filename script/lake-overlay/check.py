@@ -234,9 +234,34 @@ def warning_outputs(overlay: Path) -> None:
         assert check("--wfail", code=1) == outputs
 
 
+def single_archive(overlay: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = dict(toolchain_env(overlay, root / "home"), RAYON_NUM_THREADS="4")
+        for file in ("lakefile.toml", "Test.lean"):
+            shutil.copyfile(REPO / "tests/lake/tests/ltar" / file, root / file)
+
+        def build(*args):
+            return subprocess.check_output(
+                ["lake", "build", "-v", "--wfail", *args], cwd=root, env=env,
+                stderr=subprocess.STDOUT, text=True, timeout=60,
+            )
+
+        packed = build("+Test:ltar")
+        assert "RAYON_NUM_THREADS=1 " not in packed, packed
+        olean = root / ".lake/build/lib/lean/Test.olean"
+        original = olean.read_bytes()
+        olean.unlink()
+        log = build("--no-build", "+Test")
+        unpack, = (line for line in log.splitlines() if " -x -j -" in line)
+        assert "RAYON_NUM_THREADS=1 " in unpack and " --jobs" not in unpack, unpack
+        assert olean.read_bytes() == original
+
+
 def tests(release: Path, overlay: Path, logs: Path) -> None:
     compiler_slots(overlay)
     warning_outputs(overlay)
+    single_archive(overlay)
     lake_tests = REPO / "tests/lake"
     names = sorted(
         p.parent.relative_to(lake_tests).as_posix()
